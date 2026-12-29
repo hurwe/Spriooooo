@@ -1,0 +1,284 @@
+// K3DA - Multiplayer System
+class MultiplayerManager {
+    constructor(scene, world) {
+        this.scene = scene;
+        this.world = world;
+        this.ws = null;
+        this.connected = false;
+        this.playerId = null;
+        this.playerName = 'Player' + Math.floor(Math.random() * 1000);
+        this.remotePlayers = new Map();
+        this.updateTimer = 0;
+        this.serverUrl = 'ws://localhost:8080';
+    }
+    
+    connect(url, name) {
+        this.serverUrl = url || this.serverUrl;
+        this.playerName = name || this.playerName;
+        
+        try {
+            this.ws = new WebSocket(this.serverUrl);
+            
+            this.ws.onopen = () => {
+                this.connected = true;
+                this.send({
+                    type: 'join',
+                    name: this.playerName
+                });
+                document.getElementById('mpStatus').textContent = 'متصل!';
+                document.getElementById('mpStatus').style.color = '#4ecca3';
+            };
+            
+            this.ws.onmessage = (event) => {
+                try {
+                    const data = JSON.parse(event.data);
+                    this.handleMessage(data);
+                } catch (e) {
+                    console.error('Failed to parse message:', e);
+                }
+            };
+            
+            this.ws.onclose = () => {
+                this.connected = false;
+                document.getElementById('mpStatus').textContent = 'انقطع الاتصال';
+                document.getElementById('mpStatus').style.color = '#e94560';
+                this.clearRemotePlayers();
+            };
+            
+            this.ws.onerror = (error) => {
+                console.error('WebSocket error:', error);
+                document.getElementById('mpStatus').textContent = 'خطأ في الاتصال';
+                document.getElementById('mpStatus').style.color = '#e94560';
+            };
+            
+        } catch (e) {
+            console.error('Failed to connect:', e);
+            document.getElementById('mpStatus').textContent = 'تعذر الاتصال';
+        }
+    }
+    
+    disconnect() {
+        if (this.ws) {
+            this.ws.close();
+        }
+        this.clearRemotePlayers();
+    }
+    
+    send(data) {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify(data));
+        }
+    }
+    
+    handleMessage(data) {
+        switch (data.type) {
+            case 'welcome':
+                this.playerId = data.id;
+                break;
+                
+            case 'playerJoined':
+                this.addRemotePlayer(data.id, data.name, data.position);
+                this.addChatMessage(`${data.name} انضم إلى اللعبة`);
+                break;
+                
+            case 'playerLeft':
+                this.removeRemotePlayer(data.id);
+                break;
+                
+            case 'playerUpdate':
+                this.updateRemotePlayer(data.id, data.position, data.rotation);
+                break;
+                
+            case 'chat':
+                this.addChatMessage(`${data.name}: ${data.message}`);
+                break;
+        }
+    }
+    
+    addRemotePlayer(id, name, position) {
+        if (this.remotePlayers.has(id)) return;
+        
+        const character = new Character(this.scene, this.world, name, false);
+        if (position) {
+            character.setPosition(position.x, position.y, position.z);
+        }
+        
+        this.remotePlayers.set(id, {
+            character,
+            targetPosition: position || new BABYLON.Vector3(0, 0, 0),
+            targetRotation: 0
+        });
+    }
+    
+    removeRemotePlayer(id) {
+        const player = this.remotePlayers.get(id);
+        if (player) {
+            player.character.dispose();
+            this.remotePlayers.delete(id);
+        }
+    }
+    
+    updateRemotePlayer(id, position, rotation) {
+        const player = this.remotePlayers.get(id);
+        if (player) {
+            player.targetPosition = new BABYLON.Vector3(position.x, position.y, position.z);
+            player.targetRotation = rotation;
+        }
+    }
+    
+    clearRemotePlayers() {
+        for (let [id, player] of this.remotePlayers) {
+            player.character.dispose();
+        }
+        this.remotePlayers.clear();
+    }
+    
+    update(deltaTime, localPlayer) {
+        if (!this.connected) return;
+        
+        // Send position updates at fixed rate
+        this.updateTimer += deltaTime * 1000;
+        if (this.updateTimer >= K3DA_CONFIG.MP_UPDATE_RATE) {
+            this.updateTimer = 0;
+            this.send({
+                type: 'update',
+                position: {
+                    x: localPlayer.position.x,
+                    y: localPlayer.position.y,
+                    z: localPlayer.position.z
+                },
+                rotation: localPlayer.rotation
+            });
+        }
+        
+        // Interpolate remote players
+        for (let [id, player] of this.remotePlayers) {
+            const char = player.character;
+            char.position = BABYLON.Vector3.Lerp(char.position, player.targetPosition, deltaTime * 10);
+            char.rotation = Utils.lerp(char.rotation, player.targetRotation, deltaTime * 10);
+            char.root.position = char.position;
+            char.root.rotation.y = char.rotation;
+            
+            // Update animation based on movement
+            const speed = BABYLON.Vector3.Distance(char.position, player.targetPosition);
+            char.animSpeed = Utils.clamp(speed / 10, 0, 1);
+            char.updateAnimation(deltaTime);
+        }
+    }
+    
+    sendChat(message) {
+        this.send({
+            type: 'chat',
+            name: this.playerName,
+            message: message
+        });
+        this.addChatMessage(`أنت: ${message}`);
+    }
+    
+    addChatMessage(text) {
+        const chatMessages = document.getElementById('chatMessages');
+        if (chatMessages) {
+            const msg = document.createElement('div');
+            msg.className = 'chat-msg';
+            msg.textContent = text;
+            chatMessages.appendChild(msg);
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+            
+            // Limit messages
+            while (chatMessages.children.length > 20) {
+                chatMessages.removeChild(chatMessages.firstChild);
+            }
+        }
+    }
+}
+
+// Simple WebSocket server for local multiplayer (Node.js)
+const SERVER_CODE = `
+// multiplayer-server.js
+// Run with: node multiplayer-server.js
+const WebSocket = require('ws');
+const wss = new WebSocket.Server({ port: 8080 });
+
+const players = new Map();
+let nextId = 1;
+
+wss.on('connection', (ws) => {
+    const id = nextId++;
+    let playerName = 'Player' + id;
+    
+    ws.on('message', (data) => {
+        try {
+            const msg = JSON.parse(data);
+            
+            switch (msg.type) {
+                case 'join':
+                    playerName = msg.name || playerName;
+                    players.set(id, { ws, name: playerName, position: msg.position });
+                    ws.send(JSON.stringify({ type: 'welcome', id }));
+                    
+                    // Notify others
+                    broadcast({
+                        type: 'playerJoined',
+                        id,
+                        name: playerName,
+                        position: msg.position
+                    }, id);
+                    
+                    // Send existing players
+                    for (let [pid, player] of players) {
+                        if (pid !== id) {
+                            ws.send(JSON.stringify({
+                                type: 'playerJoined',
+                                id: pid,
+                                name: player.name,
+                                position: player.position
+                            }));
+                        }
+                    }
+                    break;
+                    
+                case 'update':
+                    if (players.has(id)) {
+                        players.get(id).position = msg.position;
+                        broadcast({
+                            type: 'playerUpdate',
+                            id,
+                            position: msg.position,
+                            rotation: msg.rotation
+                        }, id);
+                    }
+                    break;
+                    
+                case 'chat':
+                    broadcast({
+                        type: 'chat',
+                        name: playerName,
+                        message: msg.message
+                    });
+                    break;
+            }
+        } catch (e) {
+            console.error('Error:', e);
+        }
+    });
+    
+    ws.on('close', () => {
+        players.delete(id);
+        broadcast({
+            type: 'playerLeft',
+            id
+        });
+    });
+});
+
+function broadcast(msg, excludeId = null) {
+    const data = JSON.stringify(msg);
+    for (let [pid, player] of players) {
+        if (pid !== excludeId && player.ws.readyState === WebSocket.OPEN) {
+            player.ws.send(data);
+        }
+    }
+}
+
+console.log('K3DA Multiplayer Server running on ws://localhost:8080');
+`;
